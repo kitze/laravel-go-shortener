@@ -2,11 +2,34 @@ package shortener
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
 	laravel "go.laravel.com"
 )
+
+// MultiVisitSink fans out each visit to every non-nil sink in order, joining
+// any errors with [errors.Join] so partial failures are preserved and no sink
+// is skipped when an earlier sink fails.
+func MultiVisitSink(sinks ...VisitSink) VisitSink {
+	active := make([]VisitSink, 0, len(sinks))
+	for _, s := range sinks {
+		if s != nil {
+			active = append(active, s)
+		}
+	}
+	return VisitSinkFunc(func(ctx context.Context, visit ParsedVisit) error {
+		var errs []error
+		for _, s := range active {
+			if err := s.RecordVisit(ctx, visit); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		return errors.Join(errs...)
+	})
+}
 
 // Config configures the shortener Laravel for Go package.
 type Config struct {
@@ -24,10 +47,17 @@ type Config struct {
 	Validation          ValidationOptions
 	Resolve             ResolveOptions
 	RedirectStatusCode  int
-	Sink                VisitSink
-	Resolver            LinkResolver
-	PublicHandler       http.Handler
-	OnVisitError        func(visit ParsedVisit, err error)
+	// RollupRetention configures how long the in-memory RollupAggregator keeps
+	// hourly buckets (default: DefaultRollupRetention; <= 0 disables auto-pruning).
+	RollupRetention time.Duration
+	// EnableInMemoryRollup also records visits into the package's in-memory
+	// RollupAggregator when a custom Sink is configured. When Sink is non-nil
+	// and EnableInMemoryRollup is false, no disconnected aggregator is registered.
+	EnableInMemoryRollup bool
+	Sink                 VisitSink
+	Resolver             LinkResolver
+	PublicHandler        http.Handler
+	OnVisitError         func(visit ParsedVisit, err error)
 }
 
 // Package integrates the shortener kit (VisitQueue, RollupAggregator, and
@@ -44,9 +74,10 @@ func New(configure ...func(*Config)) *Package {
 	return &Package{configure: configure}
 }
 
-// Register reads SHORTENER_* / ADMIN_HOSTS environment variables, constructs
-// the VisitQueue and default RollupAggregator, registers services, and
-// optionally prepends the ADMIN_HOSTS host/CSP gate to global middleware.
+// Register reads SHORTENER_* / ADMIN_HOSTS environment variables, validates
+// configuration, constructs the VisitQueue and (when active) RollupAggregator,
+// registers services, and optionally prepends the ADMIN_HOSTS host/CSP gate to
+// global middleware.
 func (p *Package) Register(app *laravel.Registrar) error {
 	env := app.Env()
 	rawAdminHosts := env.String("SHORTENER_ADMIN_HOSTS", env.String("ADMIN_HOSTS", ""))
@@ -63,6 +94,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		DropWhenFull:       env.Bool("SHORTENER_DROP_WHEN_FULL", false),
 		TrustProxy:         env.Bool("SHORTENER_TRUST_PROXY", false),
 		RedirectStatusCode: http.StatusFound,
+		RollupRetention:    DefaultRollupRetention,
 	}
 
 	for _, fn := range p.configure {
@@ -71,11 +103,22 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		}
 	}
 
-	agg := NewRollupAggregator()
+	if cfg.RedirectStatusCode == 0 {
+		cfg.RedirectStatusCode = http.StatusFound
+	} else if !IsValidRedirectStatus(cfg.RedirectStatusCode) {
+		return fmt.Errorf("%w: %d", ErrInvalidRedirectStatus, cfg.RedirectStatusCode)
+	}
+
+	var agg *RollupAggregator
 	sink := cfg.Sink
 	if sink == nil {
+		agg = NewRollupAggregatorWithRetention(cfg.RollupRetention)
 		sink = agg
+	} else if cfg.EnableInMemoryRollup {
+		agg = NewRollupAggregatorWithRetention(cfg.RollupRetention)
+		sink = MultiVisitSink(sink, agg)
 	}
+
 	queue := NewVisitQueue(sink, VisitQueueConfig{
 		Workers:            cfg.Workers,
 		BufferSize:         cfg.BufferSize,
@@ -92,7 +135,9 @@ func (p *Package) Register(app *laravel.Registrar) error {
 
 	app.Services(p)
 	app.Services(queue)
-	app.Services(agg)
+	if agg != nil {
+		app.Services(agg)
+	}
 
 	if cfg.MountGlobalHostGate {
 		pubHandler := cfg.PublicHandler
@@ -105,10 +150,11 @@ func (p *Package) Register(app *laravel.Registrar) error {
 			})
 		}
 		gate := LaravelHostGate(HostGateConfig{
-			AdminHosts:    cfg.AdminHosts,
-			StrictEmpty:   cfg.StrictEmptyAdmin,
-			PublicCSP:     cfg.PublicCSP,
-			PublicHandler: pubHandler,
+			AdminHosts:         cfg.AdminHosts,
+			StrictEmpty:        cfg.StrictEmptyAdmin,
+			PublicCSP:          cfg.PublicCSP,
+			AllowedPathPattern: ShortLinkPathPattern(cfg.Resolve.MaxPrefixSegments),
+			PublicHandler:      pubHandler,
 		})
 		app.Middleware(func(m *laravel.Middleware) {
 			m.Global.Prepend(gate)
@@ -145,7 +191,9 @@ func QueueFrom(ctx context.Context) *VisitQueue {
 	return laravel.ServicesOf[*VisitQueue](ctx)
 }
 
-// AggregatorFrom retrieves the registered *RollupAggregator from ctx.
+// AggregatorFrom retrieves the active *RollupAggregator from ctx, or returns
+// nil when the package is configured with a custom Sink and
+// EnableInMemoryRollup is false.
 func AggregatorFrom(ctx context.Context) *RollupAggregator {
-	return laravel.ServicesOf[*RollupAggregator](ctx)
+	return From(ctx).Aggregator()
 }

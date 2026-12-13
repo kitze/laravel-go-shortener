@@ -2,6 +2,8 @@ package shortener
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -10,6 +12,24 @@ import (
 
 	"go.laravel.com/web"
 )
+
+// ErrInvalidRedirectStatus is returned when a non-redirect HTTP status code is configured.
+var ErrInvalidRedirectStatus = errors.New("shortener: redirect status code must be 301, 302, 303, 307, or 308")
+
+// IsValidRedirectStatus reports whether code is a supported HTTP redirect status
+// (301, 302, 303, 307, or 308).
+func IsValidRedirectStatus(code int) bool {
+	switch code {
+	case http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusSeeOther,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect:
+		return true
+	default:
+		return false
+	}
+}
 
 // DefaultPublicCSP is the strict Content-Security-Policy enforced on public
 // short-domain responses so public redirect hosts never execute scripts or render frames.
@@ -207,15 +227,34 @@ type RedirectOptions struct {
 	Now func() time.Time
 }
 
-// RedirectHandler returns an http.Handler that resolves multi-segment channel
-// prefix shortlinks (/x/yt/slug), validates the target URL, merges incoming
-// query parameters (target wins) + utm_source, enqueues an async visit, and
-// issues an HTTP redirect.
-func RedirectHandler(resolver LinkResolver, queue *VisitQueue, opts RedirectOptions) http.Handler {
+// TryRedirectHandler validates opts.StatusCode and returns a redirect
+// [http.Handler], or [ErrInvalidRedirectStatus] if a non-zero non-redirect
+// status code is configured.
+func TryRedirectHandler(resolver LinkResolver, queue *VisitQueue, opts RedirectOptions) (http.Handler, error) {
 	statusCode := opts.StatusCode
 	if statusCode == 0 {
 		statusCode = http.StatusFound
+	} else if !IsValidRedirectStatus(statusCode) {
+		return nil, fmt.Errorf("%w: %d", ErrInvalidRedirectStatus, statusCode)
 	}
+	opts.StatusCode = statusCode
+	return buildRedirectHandler(resolver, queue, opts), nil
+}
+
+// RedirectHandler returns an http.Handler that resolves multi-segment channel
+// prefix shortlinks (/x/yt/slug), validates the target URL, merges incoming
+// query parameters (target wins) + utm_source, enqueues an async visit, and
+// issues an HTTP redirect. Invalid or zero StatusCode values default to
+// [http.StatusFound] (302); use [TryRedirectHandler] to reject invalid codes.
+func RedirectHandler(resolver LinkResolver, queue *VisitQueue, opts RedirectOptions) http.Handler {
+	if !IsValidRedirectStatus(opts.StatusCode) {
+		opts.StatusCode = http.StatusFound
+	}
+	return buildRedirectHandler(resolver, queue, opts)
+}
+
+func buildRedirectHandler(resolver LinkResolver, queue *VisitQueue, opts RedirectOptions) http.Handler {
+	statusCode := opts.StatusCode
 	notFound := opts.NotFoundHandler
 	if notFound == nil {
 		notFound = http.HandlerFunc(writePlainNotFound)

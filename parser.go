@@ -150,15 +150,22 @@ func ParseReferrerEscaped(raw string) string {
 	return strings.ReplaceAll(host, ".", "[dot]")
 }
 
-// ParseCountry normalizes a 2-letter ISO country header (e.g. CF-IPCountry)
-// and maps missing, "XX", or "T1" values to "Unknown".
+// ParseCountry normalizes a 2-letter ASCII ISO country header (e.g. CF-IPCountry)
+// and maps missing, malformed, "XX", or "T1" values to "Unknown".
 func ParseCountry(code string) string {
 	c := strings.TrimSpace(code)
-	if len(c) < 2 {
+	if len(c) != 2 {
 		return "Unknown"
 	}
-	upper := strings.ToUpper(c[:2])
-	if upper == "XX" || upper == "T1" {
+	a, b := c[0], c[1]
+	isAlpha := func(ch byte) bool {
+		return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+	}
+	if !isAlpha(a) || !isAlpha(b) {
+		return "Unknown"
+	}
+	upper := strings.ToUpper(c)
+	if upper == "XX" {
 		return "Unknown"
 	}
 	return upper

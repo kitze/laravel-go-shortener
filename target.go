@@ -10,16 +10,20 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
 	// DefaultLinkAlphabet omits visually ambiguous characters (0, 1, O, I, l, j).
 	DefaultLinkAlphabet = "abcdefghkmnpqrstuvwxyzABCDEFGHKLMNPQRSTUVWXYZ23456789"
+	// DefaultMaxSlugLength caps valid and generated shortlink slugs.
+	DefaultMaxSlugLength = 128
 	// DefaultMaxPrefixSegments caps the number of channel prefix segments (e.g. /a/b/c/d/slug).
 	DefaultMaxPrefixSegments = 4
 	// DefaultMaxSourceLength caps the joined utm_source prefix length.
@@ -50,25 +54,41 @@ var preservedURLSet = func() map[string]bool {
 	return m
 }()
 
+// ShortLinkPathPattern builds a path regexp matching up to maxPrefixSegments
+// channel prefix segments followed by a slug up to [DefaultMaxSlugLength]
+// characters (with optional trailing "+" info suffix).
+func ShortLinkPathPattern(maxPrefixSegments int) *regexp.Regexp {
+	if maxPrefixSegments <= 0 {
+		maxPrefixSegments = DefaultMaxPrefixSegments
+	}
+	return regexp.MustCompile(fmt.Sprintf(
+		`^/(?:[A-Za-z0-9_-]{1,64}/){0,%d}[A-Za-z0-9_-]{1,%d}\+?/?$`,
+		maxPrefixSegments, DefaultMaxSlugLength,
+	))
+}
+
 // ShortLinkPathRegex matches safe public shortlink paths: up to 4 channel
-// prefix segments followed by a slug (with optional trailing "+" info suffix).
-var ShortLinkPathRegex = regexp.MustCompile(`^/(?:[A-Za-z0-9_-]{1,64}/){0,4}[A-Za-z0-9_-]{1,64}\+?/?$`)
+// prefix segments followed by a slug up to [DefaultMaxSlugLength] characters
+// (with optional trailing "+" info suffix).
+var ShortLinkPathRegex = ShortLinkPathPattern(DefaultMaxPrefixSegments)
 
 // CatchAllShortLinkRegex matches any non-empty path composed of one or more segments.
 var CatchAllShortLinkRegex = regexp.MustCompile(`^/(?:[^/]+/)*[^/]+/?$`)
 
 var (
-	slugRegex         = regexp.MustCompile(`^[a-zA-Z0-9\-_]+$`)
-	hasProtocolRegex  = regexp.MustCompile(`^(\w+:|//)`)
 	customSchemeRegex = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9+.-]*:|//)`)
 )
 
-// Validation errors returned by ValidateRedirectURL / BuildSafeTarget.
+// Validation errors returned by ValidateRedirectURL / BuildSafeTarget / TryRandomSlug.
 var (
-	ErrInvalidRedirectURL    = errors.New("shortener: invalid redirect URL")
-	ErrDisallowedScheme      = errors.New("shortener: disallowed redirect URL scheme")
-	ErrPrivateRedirectTarget = errors.New("shortener: private or loopback redirect target is disallowed")
-	ErrUnsafeRedirectHeader  = errors.New("shortener: redirect URL contains unsafe control characters")
+	ErrInvalidRedirectURL      = errors.New("shortener: invalid redirect URL")
+	ErrDisallowedScheme        = errors.New("shortener: disallowed redirect URL scheme")
+	ErrPrivateRedirectTarget   = errors.New("shortener: private or loopback redirect target is disallowed")
+	ErrUnsafeRedirectHeader    = errors.New("shortener: redirect URL contains unsafe control characters")
+	ErrInvalidRedirectQuery    = errors.New("shortener: invalid destination query string")
+	ErrInvalidSlugLength       = errors.New("shortener: invalid slug length")
+	ErrInvalidSlugAlphabet     = errors.New("shortener: invalid slug alphabet")
+	ErrDuplicateAlphabetSymbol = errors.New("shortener: slug alphabet contains duplicate symbols")
 )
 
 // IsPreservedURL reports whether s is in DefaultPreservedURLs (case-insensitive).
@@ -77,19 +97,21 @@ func IsPreservedURL(s string) bool {
 }
 
 // IsValidSlug reports whether slug contains only safe URL slug characters
-// (ASCII alphanumerics, '-', '_', or characters from customAlphabet).
+// (ASCII alphanumerics, '-', '_', or characters from customAlphabet) and fits
+// within [DefaultMaxSlugLength].
 func IsValidSlug(slug, customAlphabet string) bool {
-	if slug == "" || len(slug) > 128 {
-		return false
-	}
-	if slugRegex.MatchString(slug) {
-		return true
-	}
-	if customAlphabet == "" {
+	if slug == "" || len(slug) > DefaultMaxSlugLength || !utf8.ValidString(slug) {
 		return false
 	}
 	for _, r := range slug {
-		if r == '_' || r == '-' || strings.ContainsRune(customAlphabet, r) {
+		standard := (r >= 'a' && r <= 'z') ||
+			(r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') ||
+			r == '_' || r == '-'
+		if standard {
+			continue
+		}
+		if customAlphabet != "" && strings.ContainsRune(customAlphabet, r) {
 			continue
 		}
 		return false
@@ -97,32 +119,68 @@ func IsValidSlug(slug, customAlphabet string) bool {
 	return true
 }
 
-// RandomSlug generates a cryptographically uniform random slug using alphabet.
-func RandomSlug(alphabet string, length int) string {
+// TryRandomSlug validates alphabet and length and generates a cryptographically
+// uniform random slug. Supports arbitrary alphabet sizes and Unicode runes.
+func TryRandomSlug(alphabet string, length int) (string, error) {
 	if alphabet == "" {
+		alphabet = DefaultLinkAlphabet
+	}
+	if length <= 0 || length > DefaultMaxSlugLength {
+		return "", fmt.Errorf("%w: must be between 1 and %d", ErrInvalidSlugLength, DefaultMaxSlugLength)
+	}
+	if !utf8.ValidString(alphabet) {
+		return "", ErrInvalidSlugAlphabet
+	}
+	runes := []rune(alphabet)
+	if len(runes) == 0 {
+		return "", ErrInvalidSlugAlphabet
+	}
+	seen := make(map[rune]struct{}, len(runes))
+	for _, r := range runes {
+		if _, dup := seen[r]; dup {
+			return "", ErrDuplicateAlphabetSymbol
+		}
+		seen[r] = struct{}{}
+	}
+	return sampleRunes(runes, length)
+}
+
+func sampleRunes(runes []rune, length int) (string, error) {
+	maxIdx := big.NewInt(int64(len(runes)))
+	var b strings.Builder
+	b.Grow(length)
+	for i := 0; i < length; i++ {
+		n, err := rand.Int(rand.Reader, maxIdx)
+		if err != nil {
+			return "", fmt.Errorf("shortener: generate random slug: %w", err)
+		}
+		b.WriteRune(runes[n.Int64()])
+	}
+	return b.String(), nil
+}
+
+// RandomSlug generates a cryptographically uniform random slug using alphabet.
+// It supports arbitrary alphabet sizes and Unicode runes without looping or
+// splitting multibyte characters. Use [TryRandomSlug] for strict validation.
+func RandomSlug(alphabet string, length int) string {
+	if alphabet == "" || !utf8.ValidString(alphabet) {
 		alphabet = DefaultLinkAlphabet
 	}
 	if length <= 0 {
 		length = 6
 	}
-	out := make([]byte, length)
-	buf := make([]byte, length*2)
-	al := len(alphabet)
-	limit := 256 - (256 % al)
-	filled := 0
-	for filled < length {
-		_, _ = rand.Read(buf)
-		for _, b := range buf {
-			if int(b) < limit {
-				out[filled] = alphabet[int(b)%al]
-				filled++
-				if filled == length {
-					break
-				}
-			}
-		}
+	if length > DefaultMaxSlugLength {
+		length = DefaultMaxSlugLength
 	}
-	return string(out)
+	runes := []rune(alphabet)
+	if len(runes) == 0 {
+		runes = []rune(DefaultLinkAlphabet)
+	}
+	slug, err := sampleRunes(runes, length)
+	if err != nil {
+		panic(err)
+	}
+	return slug
 }
 
 // ResolvedPath holds the parsed slug, multi-segment channel prefix source, and
@@ -182,7 +240,7 @@ func ResolvePath(rawPath string, opts ...ResolveOptions) (ResolvedPath, bool) {
 	lastSeg := segments[len(segments)-1]
 	hasPlus := strings.HasSuffix(lastSeg, "+")
 	address := strings.TrimSuffix(lastSeg, "+")
-	if address == "" {
+	if address == "" || len(address) > DefaultMaxSlugLength {
 		return ResolvedPath{}, false
 	}
 
@@ -216,32 +274,46 @@ func ResolvePath(rawPath string, opts ...ResolveOptions) (ResolvedPath, bool) {
 }
 
 // BuildTarget merges incoming query parameters and an optional channel source
-// prefix into linkTarget. Existing query parameters on linkTarget ALWAYS win,
-// and a non-empty source sets utm_source only when absent from both linkTarget
-// and incomingQuery (Wait: incoming query params are merged first, so an
-// explicit incoming utm_source also wins over the path prefix unless target already has it).
+// prefix into linkTarget. Existing query parameters on linkTarget ALWAYS win
+// and their original raw representation is preserved; only missing parameters
+// are appended. If linkTarget or its existing query string cannot be parsed,
+// linkTarget is returned unchanged.
 func BuildTarget(linkTarget string, incomingQuery url.Values, source string) string {
-	u, err := url.Parse(linkTarget)
-	if err != nil || u.Scheme == "" {
+	target, err := buildTarget(linkTarget, incomingQuery, source)
+	if err != nil {
 		return linkTarget
 	}
-	q := u.Query()
-	changed := false
+	return target
+}
+
+func buildTarget(linkTarget string, incomingQuery url.Values, source string) (string, error) {
+	u, err := url.Parse(linkTarget)
+	if err != nil || u.Scheme == "" {
+		return "", ErrInvalidRedirectURL
+	}
+	existing, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalidRedirectQuery, err)
+	}
+	additions := url.Values{}
 	for key, vals := range incomingQuery {
-		if len(vals) == 0 || q.Has(key) {
+		if len(vals) == 0 || existing.Has(key) {
 			continue
 		}
-		q.Set(key, vals[len(vals)-1])
-		changed = true
+		additions.Set(key, vals[len(vals)-1])
 	}
-	if s := strings.TrimSpace(source); s != "" && !q.Has("utm_source") {
-		q.Set("utm_source", s)
-		changed = true
+	if s := strings.TrimSpace(source); s != "" && !existing.Has("utm_source") && !additions.Has("utm_source") {
+		additions.Set("utm_source", s)
 	}
-	if changed {
-		u.RawQuery = q.Encode()
+	if len(additions) > 0 {
+		encoded := additions.Encode()
+		if u.RawQuery == "" {
+			u.RawQuery = encoded
+		} else {
+			u.RawQuery = u.RawQuery + "&" + encoded
+		}
 	}
-	return u.String()
+	return u.String(), nil
 }
 
 // ValidationOptions controls redirect target validation rules.
@@ -339,12 +411,16 @@ func ValidateRedirectURL(raw string, opts ...ValidationOptions) error {
 }
 
 // BuildSafeTarget validates linkTarget with ValidateRedirectURL before merging
-// incomingQuery and source via BuildTarget.
+// incomingQuery and source. Returns an error if the destination URL or its
+// query string is invalid.
 func BuildSafeTarget(linkTarget string, incomingQuery url.Values, source string, opts ...ValidationOptions) (string, error) {
 	if err := ValidateRedirectURL(linkTarget, opts...); err != nil {
 		return "", err
 	}
-	target := BuildTarget(linkTarget, incomingQuery, source)
+	target, err := buildTarget(linkTarget, incomingQuery, source)
+	if err != nil {
+		return "", err
+	}
 	if err := ValidateRedirectURL(target, opts...); err != nil {
 		return "", err
 	}
@@ -465,10 +541,10 @@ func isValidPublicHostname(host string, allowSingleLabel bool) bool {
 	return true
 }
 
-// AddProtocol prepends "https://" (or "http://" if defaultScheme is provided) when
-// raw lacks an explicit scheme.
+// AddProtocol prepends "https://" when raw lacks an explicit RFC 3986 scheme
+// or protocol-relative prefix.
 func AddProtocol(raw string) string {
-	if hasProtocolRegex.MatchString(raw) {
+	if customSchemeRegex.MatchString(raw) {
 		return raw
 	}
 	return "https://" + raw

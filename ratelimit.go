@@ -36,7 +36,7 @@ func NewRateLimiter(enabled bool) *RateLimiter {
 }
 
 func (l *RateLimiter) currentTime() time.Time {
-	if l.now != nil {
+	if l != nil && l.now != nil {
 		return l.now()
 	}
 	return time.Now()

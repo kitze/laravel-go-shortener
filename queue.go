@@ -35,6 +35,8 @@ type ParsedVisit struct {
 }
 
 // VisitSink persists or aggregates normalized visit events.
+// Implementations must honor ctx cancellation and deadlines so processing
+// timeouts and forced shutdowns complete promptly.
 type VisitSink interface {
 	RecordVisit(ctx context.Context, visit ParsedVisit) error
 }
@@ -58,8 +60,9 @@ type QueueStats struct {
 // VisitQueueConfig configures an asynchronous buffered VisitQueue.
 type VisitQueueConfig struct {
 	// Workers is the number of background worker goroutines (default: 4).
+	// Concurrent sink calls never exceed Workers.
 	Workers int
-	// BufferSize is the buffered channel capacity (default: 4096).
+	// BufferSize is the primary queue capacity (default: 4096).
 	BufferSize int
 	// ProcessTimeout is the per-event sink timeout (default: 10s).
 	ProcessTimeout time.Duration
@@ -67,25 +70,56 @@ type VisitQueueConfig struct {
 	SkipBots *bool
 	// EscapeReferrerDots replaces "." with "[dot]" in Referrer when true.
 	EscapeReferrerDots bool
-	// DropWhenFull drops new visits instead of spawning overflow goroutines when the channel is full.
+	// DropWhenFull drops new visits as soon as BufferSize items are pending.
+	// When false, bursts beyond BufferSize are buffered up to a bounded
+	// overflow cap while keeping sink concurrency strictly bounded to Workers.
 	DropWhenFull bool
 	// OnError is invoked whenever VisitSink.RecordVisit returns an error.
+	// Callbacks are dispatched on a bounded internal channel so a slow or
+	// blocked callback never stalls visit workers.
 	OnError func(visit ParsedVisit, err error)
 }
 
-// VisitQueue processes shortlink visit analytics asynchronously so redirects
-// remain non-blocking, with Flush and graceful Close draining.
-type VisitQueue struct {
-	sink     VisitSink
-	cfg      VisitQueueConfig
-	skipBots bool
+type visitGen struct {
+	remaining int
+	done      chan struct{}
+}
 
-	jobs     chan VisitEvent
-	wg       sync.WaitGroup
-	inFlight sync.WaitGroup
-	mu       sync.RWMutex
-	closed   bool
-	once     sync.Once
+type queuedVisit struct {
+	ev  VisitEvent
+	gen *visitGen
+}
+
+type visitErrorItem struct {
+	visit ParsedVisit
+	err   error
+}
+
+// VisitQueue processes shortlink visit analytics asynchronously so redirects
+// remain non-blocking, with snapshot Flush and graceful Close draining.
+type VisitQueue struct {
+	sink       VisitSink
+	cfg        VisitQueueConfig
+	skipBots   bool
+	maxPending int
+
+	mu         sync.Mutex
+	cond       *sync.Cond
+	pending    []queuedVisit
+	head       int
+	closed     bool
+	currentGen *visitGen
+	sealedGens []*visitGen
+
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+
+	errCh chan visitErrorItem
+	errWG sync.WaitGroup
+
+	wg      sync.WaitGroup
+	once    sync.Once
+	drained chan struct{}
 
 	enqueued    atomic.Int64
 	processed   atomic.Int64
@@ -94,7 +128,7 @@ type VisitQueue struct {
 	errors      atomic.Int64
 }
 
-// NewVisitQueue starts worker goroutines reading from a buffered channel.
+// NewVisitQueue starts worker goroutines reading from a bounded FIFO queue.
 func NewVisitQueue(sink VisitSink, cfg VisitQueueConfig) *VisitQueue {
 	if cfg.Workers <= 0 {
 		cfg.Workers = 4
@@ -110,12 +144,41 @@ func NewVisitQueue(sink VisitSink, cfg VisitQueueConfig) *VisitQueue {
 		skipBots = *cfg.SkipBots
 	}
 
-	q := &VisitQueue{
-		sink:     sink,
-		cfg:      cfg,
-		skipBots: skipBots,
-		jobs:     make(chan VisitEvent, cfg.BufferSize),
+	maxPending := cfg.BufferSize
+	if !cfg.DropWhenFull {
+		maxPending = cfg.BufferSize * 16
+		if maxPending < 4096 {
+			maxPending = 4096
+		}
 	}
+
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	q := &VisitQueue{
+		sink:       sink,
+		cfg:        cfg,
+		skipBots:   skipBots,
+		maxPending: maxPending,
+		baseCtx:    baseCtx,
+		baseCancel: baseCancel,
+		drained:    make(chan struct{}),
+	}
+	q.cond = sync.NewCond(&q.mu)
+
+	if cfg.OnError != nil {
+		errBuf := cfg.BufferSize
+		if errBuf < 64 {
+			errBuf = 64
+		}
+		q.errCh = make(chan visitErrorItem, errBuf)
+		q.errWG.Add(1)
+		go func() {
+			defer q.errWG.Done()
+			for item := range q.errCh {
+				q.cfg.OnError(item.visit, item.err)
+			}
+		}()
+	}
+
 	for i := 0; i < cfg.Workers; i++ {
 		q.wg.Add(1)
 		go q.worker()
@@ -125,7 +188,7 @@ func NewVisitQueue(sink VisitSink, cfg VisitQueueConfig) *VisitQueue {
 
 // Enqueue submits a visit event without blocking the caller. It returns true if
 // accepted for processing, or false if the queue is closed, the event was a
-// filtered bot, or the buffer was full with DropWhenFull enabled.
+// filtered bot, or the queue capacity was reached.
 func (q *VisitQueue) Enqueue(ev VisitEvent) bool {
 	if q == nil {
 		return false
@@ -138,75 +201,117 @@ func (q *VisitQueue) Enqueue(ev VisitEvent) bool {
 		ev.Timestamp = time.Now().UTC()
 	}
 
-	q.mu.RLock()
-	defer q.mu.RUnlock()
+	q.mu.Lock()
 	if q.closed {
+		q.mu.Unlock()
 		return false
 	}
-
-	q.inFlight.Add(1)
-	select {
-	case q.jobs <- ev:
-		q.enqueued.Add(1)
-		return true
-	default:
-		if q.cfg.DropWhenFull {
-			q.inFlight.Done()
-			q.dropped.Add(1)
-			return false
-		}
-		q.enqueued.Add(1)
-		go func() {
-			defer q.inFlight.Done()
-			q.process(ev)
-		}()
-		return true
+	if len(q.pending)-q.head >= q.maxPending {
+		q.mu.Unlock()
+		q.dropped.Add(1)
+		return false
 	}
+	if q.currentGen == nil {
+		q.currentGen = &visitGen{done: make(chan struct{})}
+	}
+	gen := q.currentGen
+	gen.remaining++
+	q.pending = append(q.pending, queuedVisit{ev: ev, gen: gen})
+	q.enqueued.Add(1)
+	q.cond.Signal()
+	q.mu.Unlock()
+	return true
 }
 
-// Flush waits until all currently queued and in-flight visits finish processing,
-// or returns ctx.Err() if ctx expires first.
+// Flush waits until all visits accepted before Flush was called finish
+// processing, or returns ctx.Err() if ctx expires first. Visits enqueued after
+// Flush begins do not extend the wait.
 func (q *VisitQueue) Flush(ctx context.Context) error {
 	if q == nil {
 		return nil
 	}
-	done := make(chan struct{})
-	go func() {
-		q.inFlight.Wait()
-		close(done)
-	}()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	q.mu.Lock()
+	waitChans := make([]<-chan struct{}, 0, len(q.sealedGens)+1)
+	for _, g := range q.sealedGens {
+		waitChans = append(waitChans, g.done)
+	}
+	if q.currentGen != nil && q.currentGen.remaining > 0 {
+		q.sealedGens = append(q.sealedGens, q.currentGen)
+		waitChans = append(waitChans, q.currentGen.done)
+		q.currentGen = nil
+	}
+	q.mu.Unlock()
+
+	for _, ch := range waitChans {
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+// Close stops accepting new visits and drains all buffered and in-flight work
+// until completion or ctx cancellation. Safe to call multiple times.
+func (q *VisitQueue) Close(ctx context.Context) error {
+	if q == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	q.startClose(false)
 	select {
-	case <-done:
+	case <-q.drained:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
-// Close stops accepting new visits and drains all buffered and in-flight work
-// until completion or ctx cancellation.
-func (q *VisitQueue) Close(ctx context.Context) error {
+// ForceClose stops accepting new visits, cancels the parent context of any
+// in-flight sink calls, and waits for workers to exit or ctx cancellation.
+func (q *VisitQueue) ForceClose(ctx context.Context) error {
 	if q == nil {
 		return nil
 	}
-	q.once.Do(func() {
-		q.mu.Lock()
-		q.closed = true
-		close(q.jobs)
-		q.mu.Unlock()
-	})
-	done := make(chan struct{})
-	go func() {
-		q.wg.Wait()
-		q.inFlight.Wait()
-		close(done)
-	}()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	q.startClose(true)
 	select {
-	case <-done:
+	case <-q.drained:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func (q *VisitQueue) startClose(cancelInFlight bool) {
+	if cancelInFlight {
+		q.baseCancel()
+	}
+	q.once.Do(func() {
+		q.mu.Lock()
+		q.closed = true
+		q.cond.Broadcast()
+		q.mu.Unlock()
+
+		go func() {
+			q.wg.Wait()
+			q.baseCancel()
+			if q.errCh != nil {
+				close(q.errCh)
+				q.errWG.Wait()
+			}
+			close(q.drained)
+		}()
+	})
 }
 
 // Stats returns a snapshot of queue counters.
@@ -225,9 +330,61 @@ func (q *VisitQueue) Stats() QueueStats {
 
 func (q *VisitQueue) worker() {
 	defer q.wg.Done()
-	for ev := range q.jobs {
-		q.process(ev)
-		q.inFlight.Done()
+	for {
+		q.mu.Lock()
+		for len(q.pending)-q.head == 0 && !q.closed {
+			q.cond.Wait()
+		}
+		if len(q.pending)-q.head == 0 && q.closed {
+			q.mu.Unlock()
+			return
+		}
+		item := q.pending[q.head]
+		q.pending[q.head] = queuedVisit{}
+		q.head++
+		if q.head == len(q.pending) {
+			q.pending = q.pending[:0]
+			q.head = 0
+		} else if q.head >= 64 && q.head*2 >= len(q.pending) {
+			n := copy(q.pending, q.pending[q.head:])
+			clear(q.pending[n:])
+			q.pending = q.pending[:n]
+			q.head = 0
+		}
+		q.mu.Unlock()
+
+		q.process(item.ev)
+		q.markDone(item.gen)
+	}
+}
+
+func (q *VisitQueue) markDone(gen *visitGen) {
+	q.mu.Lock()
+	gen.remaining--
+	if gen.remaining == 0 {
+		close(gen.done)
+		if q.currentGen == gen {
+			q.currentGen = nil
+		} else {
+			for i, g := range q.sealedGens {
+				if g == gen {
+					q.sealedGens = append(q.sealedGens[:i], q.sealedGens[i+1:]...)
+					break
+				}
+			}
+		}
+	}
+	q.mu.Unlock()
+}
+
+func (q *VisitQueue) notifyError(visit ParsedVisit, err error) {
+	if q.errCh == nil {
+		return
+	}
+	select {
+	case q.errCh <- visitErrorItem{visit: visit, err: err}:
+	default:
+		// Error callback channel is saturated; drop notification so visit workers stay bounded.
 	}
 }
 
@@ -262,14 +419,17 @@ func (q *VisitQueue) process(ev VisitEvent) {
 	}
 
 	if q.sink != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), q.cfg.ProcessTimeout)
+		if err := q.baseCtx.Err(); err != nil {
+			q.errors.Add(1)
+			q.notifyError(parsed, err)
+			return
+		}
+		ctx, cancel := context.WithTimeout(q.baseCtx, q.cfg.ProcessTimeout)
 		err := q.sink.RecordVisit(ctx, parsed)
 		cancel()
 		if err != nil {
 			q.errors.Add(1)
-			if q.cfg.OnError != nil {
-				q.cfg.OnError(parsed, err)
-			}
+			q.notifyError(parsed, err)
 			return
 		}
 	}
